@@ -20,6 +20,12 @@ Config.Storage = {
     blipScale = 0.2,
 }
 
+Config.PutAway = {
+    -- Direct rear ox_target put-away works anywhere for the wagon owner.
+    -- The server still validates ownership, wagon identity, entity existence, and distance.
+    serverDistance = 6.0,
+}
+
 
 Config.Target = {
     dealerDistance = 2.5,
@@ -32,7 +38,9 @@ Config.Target = {
     wagonRearFallback = -2.2,
     wagonRearExtra = 0.35,
     wagonRearHeight = 0.45,
-    wagonZoneUpdateInterval = 600,
+    wagonZoneUpdateInterval = 700,
+    wagonDiscoveryInterval = 1500,
+    wagonScanDistance = 80.0,
     wagonZoneMoveThreshold = 0.65,
     wagonZoneHeadingThreshold = 8.0,
     drawWagonSprite = true,
@@ -45,6 +53,14 @@ Config.Target = {
 Config.Call = {
     spawnDistance = 12.0,
     nearbyDistance = 50.0,
+}
+
+
+Config.Lockpick = {
+    difficulty = 'normal',
+    accessSeconds = 60,
+    attemptTimeout = 90,
+    cooldownSeconds = 10,
 }
 
 -- Public wagon yards. Players can store a spawned owned wagon at any of these

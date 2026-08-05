@@ -6,7 +6,7 @@ rdr3_warning 'I acknowledge that this is a prerelease build of RedM, and I am aw
 name 'node7-wagons'
 author 'NODE7 Development Studios'
 description 'NODE7 wagon ownership, ox_target interaction, persistent storage, keys, locking, trading, and active wagon calling.'
-version '1.2.1'
+version '1.3.6'
 
 lua54 'yes'
 
@@ -31,4 +31,5 @@ dependencies {
     'node7-inventory',
     'node7-menu',
     'ox_target',
+    'node7-lockpick-minigame',
 }

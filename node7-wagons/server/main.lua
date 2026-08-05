@@ -1,5 +1,17 @@
 local Node7Core = exports['node7-core']:GetCoreObject()
 local SpawnedBySource = {}
+local PendingLockpicks = {}
+local TemporaryLockpickAccess = {}
+local LockpickCooldowns = {}
+
+local function isLockedValue(value)
+    if value == true or value == 1 then return true end
+    if type(value) == 'string' then
+        value = value:lower()
+        return value == '1' or value == 'true' or value == 'locked'
+    end
+    return false
+end
 
 local function debugPrint(message)
     if Config.Debug then
@@ -46,6 +58,30 @@ local function hasKey(keys, citizenid)
     return false
 end
 
+
+local function accessKey(source, wagonid)
+    return ('%s:%s'):format(tonumber(source) or 0, tostring(wagonid or ''))
+end
+
+local function hasTemporaryLockpickAccess(source, wagonid)
+    local key = accessKey(source, wagonid)
+    local expiresAt = tonumber(TemporaryLockpickAccess[key]) or 0
+    if expiresAt <= os.time() then
+        TemporaryLockpickAccess[key] = nil
+        return false
+    end
+    return true
+end
+
+local function clearLockpickAccessForWagon(wagonid)
+    wagonid = tostring(wagonid or '')
+    for key in pairs(TemporaryLockpickAccess) do
+        if key:sub(-(wagonid:len() + 1)) == (':' .. wagonid) then
+            TemporaryLockpickAccess[key] = nil
+        end
+    end
+end
+
 local function findWagonConfig(model)
     for _, wagon in ipairs(Config.Wagons) do
         if wagon.model == model then return wagon end
@@ -69,6 +105,119 @@ local function getEntityFromNetworkId(networkId)
         return nil
     end
     return entity
+end
+
+
+local function getEntityStateValue(entity, key)
+    local ok, value = pcall(function()
+        return Entity(entity).state[key]
+    end)
+    if not ok then return nil end
+    return value
+end
+
+local function normalizeHash(value)
+    value = tonumber(value) or 0
+    if value < 0 then value = value + 4294967296 end
+    return value % 4294967296
+end
+
+local function modelMatchesWagon(entity, model)
+    if not model or model == '' then return true end
+    local ok, entityModel = pcall(GetEntityModel, entity)
+    if not ok or not entityModel then return false end
+    return normalizeHash(entityModel) == normalizeHash(joaat(model))
+end
+
+local function verifyWagonEntity(source, wagon, networkId, maximumDistance)
+    if type(wagon) ~= 'table' or not wagon.wagonid then
+        return nil, 'missing_record'
+    end
+
+    networkId = tonumber(networkId) or 0
+    if networkId <= 0 then
+        return nil, 'missing_network_id'
+    end
+
+    local entity
+    for _ = 1, 10 do
+        entity = getEntityFromNetworkId(networkId)
+        if entity then break end
+        Wait(50)
+    end
+    if not entity then
+        return nil, 'missing_entity'
+    end
+
+    local stateWagonId
+    for _ = 1, 6 do
+        stateWagonId = getEntityStateValue(entity, 'node7WagonId')
+        if stateWagonId ~= nil then break end
+        Wait(50)
+    end
+
+    local databaseIdMatches = tonumber(wagon.network_id) == networkId
+    local stateIdMatches = stateWagonId ~= nil
+        and tostring(stateWagonId) == tostring(wagon.wagonid)
+
+    local ownerSpawn = SpawnedBySource[source]
+    local ownerSpawnMatches = ownerSpawn ~= nil
+        and tostring(ownerSpawn.wagonid or '') == tostring(wagon.wagonid)
+
+    if stateWagonId ~= nil and not stateIdMatches then
+        return nil, 'state_id_mismatch'
+    end
+
+    -- A matching replicated wagon ID is the normal path. The database mapping
+    -- and owner spawn registry are safe fallbacks while the state bag is still
+    -- arriving on the server immediately after a client-created wagon spawns.
+    if not stateIdMatches and not databaseIdMatches and not ownerSpawnMatches then
+        return nil, 'identity_unavailable'
+    end
+
+    if not modelMatchesWagon(entity, wagon.model) then
+        return nil, 'model_mismatch'
+    end
+
+    local ped = GetPlayerPed(source)
+    if not ped or ped == 0 then
+        return nil, 'missing_player_ped'
+    end
+
+    local distance = #(GetEntityCoords(ped) - GetEntityCoords(entity))
+    if distance > (tonumber(maximumDistance) or 8.0) then
+        return nil, 'too_far'
+    end
+
+    -- Repair a stale or missing database mapping only after the physical entity,
+    -- stable wagon ID/model and proximity checks have passed.
+    if not databaseIdMatches then
+        local updated = MySQL.update.await(
+            'UPDATE `node7_wagons` SET `network_id` = ? WHERE `wagonid` = ?',
+            { networkId, wagon.wagonid }
+        )
+        if not updated or updated < 1 then
+            return nil, 'mapping_update_failed'
+        end
+        wagon.network_id = networkId
+    end
+
+    -- Restore the server-side state bag when the entity arrived before its
+    -- client-replicated identity values.
+    if stateWagonId == nil then
+        pcall(function()
+            Entity(entity).state:set('node7WagonId', tostring(wagon.wagonid), true)
+            if wagon.citizenid then
+                Entity(entity).state:set('node7WagonOwner', tostring(wagon.citizenid), true)
+            end
+            if wagon.name then
+                Entity(entity).state:set('node7WagonName', tostring(wagon.name), true)
+            end
+            Entity(entity).state:set('node7WagonLocked', isLockedValue(wagon.locked), true)
+        end)
+    end
+
+    return entity, nil
 end
 
 local function isPlayerNearEntity(source, networkId, maximumDistance)
@@ -339,6 +488,22 @@ RegisterNetEvent('node7-wagons:server:registerSpawn', function(wagonid, networkI
 
     if updated and updated > 0 then
         SpawnedBySource[source] = { wagonid = wagonid, networkId = networkId }
+
+        local wagon = MySQL.single.await([[
+            SELECT `name`, `locked`
+            FROM `node7_wagons`
+            WHERE `citizenid` = ? AND `wagonid` = ?
+            LIMIT 1
+        ]], { citizenid, wagonid })
+        local entity = getEntityFromNetworkId(networkId)
+        if wagon and entity then
+            pcall(function()
+                Entity(entity).state:set('node7WagonId', wagonid, true)
+                Entity(entity).state:set('node7WagonOwner', citizenid, true)
+                Entity(entity).state:set('node7WagonName', wagon.name or 'Wagon', true)
+                Entity(entity).state:set('node7WagonLocked', isLockedValue(wagon.locked), true)
+            end)
+        end
     end
 end)
 
@@ -347,54 +512,303 @@ RegisterNetEvent('node7-wagons:server:openStorage', function(wagonid, networkId)
     local citizenid = getCitizenId(source)
     wagonid = tostring(wagonid or '')
     networkId = tonumber(networkId) or 0
-    if not citizenid or wagonid == '' then return end
+    if not citizenid or wagonid == '' or networkId <= 0 then return end
 
     local wagon = MySQL.single.await([[
-        SELECT `wagonid`, `name`, `storage`, `weight`, `network_id`
+        SELECT `citizenid`, `wagonid`, `model`, `name`, `storage`, `weight`, `locked`, `keys`, `network_id`, `active`
         FROM `node7_wagons`
-        WHERE `citizenid` = ? AND `wagonid` = ? AND `active` = 1
+        WHERE `wagonid` = ?
         LIMIT 1
-    ]], { citizenid, wagonid })
+    ]], { wagonid })
 
-    if not wagon or tonumber(wagon.network_id) ~= networkId then
-        notify(source, 'The wagon could not be verified.', 'error')
+    if not wagon then
+        notify(source, 'This wagon is not registered.', 'error')
         return
     end
 
-    if not isPlayerNearEntity(source, networkId, Config.Storage.serverDistance) then
-        notify(source, 'Move to the rear of your wagon.', 'error')
+    -- Physical wagon interactions must not depend on the owner's J-call
+    -- selection flag. The spawned entity, stable wagon ID, model and distance
+    -- checks below are the authority for storage and lock interactions.
+    local entity, verifyError = verifyWagonEntity(source, wagon, networkId, Config.Storage.serverDistance)
+    if not entity then
+        debugPrint(('Storage verification failed for %s: %s'):format(wagonid, tostring(verifyError)))
+        notify(source, verifyError == 'too_far' and 'Move to the rear of the wagon.' or 'The wagon entity is not available yet.', 'error')
+        return
+    end
+
+    local isOwner = tostring(wagon.citizenid) == tostring(citizenid)
+    local isKeyHolder = hasKey(safeJsonArray(wagon.keys), citizenid)
+    local lockpicked = hasTemporaryLockpickAccess(source, wagonid)
+
+    -- The database is the single authoritative lock state. Entity state bags are
+    -- only a replicated display/target hint and cannot authorize inventory access.
+    if isLockedValue(wagon.locked) and not lockpicked then
+        notify(source, 'This wagon storage is locked.', 'error')
+        return
+    end
+
+    if not isOwner and not isKeyHolder and not lockpicked then
+        notify(source, 'You do not have access to this wagon storage.', 'error')
         return
     end
 
     openWagonInventory(source, wagon)
 end)
 
-RegisterNetEvent('node7-wagons:server:toggleLock', function(data)
+RegisterNetEvent('node7-wagons:server:setLockState', function(data)
     local source = source
     local citizenid = getCitizenId(source)
     local wagonid = type(data) == 'table' and tostring(data.wagonid or '') or ''
     local networkId = type(data) == 'table' and tonumber(data.networkId) or 0
-    if not citizenid or wagonid == '' then return end
+    local desiredLocked = type(data) == 'table' and data.locked == true
+    if not citizenid or wagonid == '' or networkId <= 0 then return end
 
     local wagon = MySQL.single.await([[
-        SELECT `wagonid`, `locked`, `network_id`
+        SELECT `citizenid`, `wagonid`, `model`, `name`, `locked`, `network_id`, `active`
         FROM `node7_wagons`
-        WHERE `citizenid` = ? AND `wagonid` = ? AND `active` = 1
+        WHERE `wagonid` = ?
         LIMIT 1
+    ]], { wagonid })
+
+    if not wagon then
+        notify(source, 'This wagon is not registered.', 'error')
+        return
+    end
+
+    if tostring(wagon.citizenid) ~= tostring(citizenid) then
+        notify(source, 'Only the wagon owner can lock or unlock it.', 'error')
+        return
+    end
+
+    local entity, verifyError = verifyWagonEntity(source, wagon, networkId, Config.Storage.serverDistance)
+    if not entity then
+        debugPrint(('Lock verification failed for %s: %s'):format(wagonid, tostring(verifyError)))
+        notify(source, verifyError == 'too_far' and 'Move to the rear of the wagon.' or 'The wagon entity is not available yet.', 'error')
+        return
+    end
+
+    local value = desiredLocked and 1 or 0
+    local currentValue = isLockedValue(wagon.locked) and 1 or 0
+
+    if currentValue ~= value then
+        local updated = MySQL.update.await([[
+            UPDATE `node7_wagons`
+            SET `locked` = ?
+            WHERE `citizenid` = ? AND `wagonid` = ? AND `network_id` = ?
+        ]], { value, citizenid, wagonid, networkId })
+
+        if not updated or updated < 1 then
+            notify(source, 'The wagon lock state could not be changed.', 'error')
+            return
+        end
+    end
+
+    clearLockpickAccessForWagon(wagonid)
+
+    if entity then
+        pcall(function()
+            Entity(entity).state:set('node7WagonLocked', desiredLocked, true)
+        end)
+    end
+
+    if desiredLocked and GetResourceState('node7-inventory') == 'started' then
+        -- Locking immediately closes this wagon stash for whoever currently has
+        -- it open, not merely for the owner pressing the target action.
+        local identifier = inventoryIdentifier(wagonid)
+        local ok, inventory = pcall(function()
+            return exports['node7-inventory']:GetInventory(identifier)
+        end)
+        local openedBy = ok and type(inventory) == 'table' and tonumber(inventory.isOpen) or nil
+        if openedBy and openedBy > 0 then
+            pcall(function()
+                exports['node7-inventory']:CloseInventory(openedBy, identifier)
+            end)
+        end
+    end
+
+    TriggerClientEvent('node7-wagons:client:lockState', -1, wagonid, desiredLocked, false)
+    TriggerClientEvent('node7-wagons:client:lockState', source, wagonid, desiredLocked, true)
+end)
+
+RegisterNetEvent('node7-wagons:server:requestLockpick', function(wagonid, networkId)
+    local source = source
+    local citizenid = getCitizenId(source)
+    wagonid = tostring(wagonid or '')
+    networkId = tonumber(networkId) or 0
+    if not citizenid or wagonid == '' or networkId <= 0 then return end
+
+    if GetResourceState('node7-lockpick-minigame') ~= 'started' then
+        notify(source, 'The lockpick minigame is unavailable.', 'error')
+        return
+    end
+
+    local wagon = MySQL.single.await([[
+        SELECT `citizenid`, `wagonid`, `model`, `name`, `locked`, `network_id`, `active`
+        FROM `node7_wagons`
+        WHERE `wagonid` = ?
+        LIMIT 1
+    ]], { wagonid })
+
+    if not wagon then
+        notify(source, 'This wagon is not registered.', 'error')
+        return
+    end
+
+    local entity, verifyError = verifyWagonEntity(source, wagon, networkId, Config.Storage.serverDistance)
+    if not entity then
+        debugPrint(('Lockpick verification failed for %s: %s'):format(wagonid, tostring(verifyError)))
+        notify(source, verifyError == 'too_far' and 'Move to the rear of the wagon.' or 'The wagon entity is not available yet.', 'error')
+        return
+    end
+
+    if tostring(wagon.citizenid) == tostring(citizenid) then
+        notify(source, 'Use the rear Unlock Wagon target on your own wagon.', 'error')
+        return
+    end
+
+    if not isLockedValue(wagon.locked) then
+        notify(source, 'This wagon is already unlocked.', 'error')
+        return
+    end
+
+    local now = os.time()
+    local cooldownKey = accessKey(source, wagonid)
+    local cooldownUntil = tonumber(LockpickCooldowns[cooldownKey]) or 0
+    if cooldownUntil > now then
+        notify(source, ('Wait %s seconds before trying again.'):format(cooldownUntil - now), 'error')
+        return
+    end
+
+    PendingLockpicks[source] = {
+        wagonid = wagonid,
+        networkId = networkId,
+        expiresAt = now + (tonumber((Config.Lockpick or {}).attemptTimeout) or 90),
+    }
+    LockpickCooldowns[cooldownKey] = now + (tonumber((Config.Lockpick or {}).cooldownSeconds) or 10)
+
+    TriggerClientEvent('node7-wagons:client:startLockpick', source, {
+        wagonid = wagonid,
+        networkId = networkId,
+        difficulty = (Config.Lockpick or {}).difficulty or 'normal',
+    })
+end)
+
+RegisterNetEvent('node7-wagons:server:completeLockpick', function(wagonid, networkId, success)
+    local source = source
+    local citizenid = getCitizenId(source)
+    wagonid = tostring(wagonid or '')
+    networkId = tonumber(networkId) or 0
+    local pending = PendingLockpicks[source]
+    PendingLockpicks[source] = nil
+
+    if not citizenid or not pending
+        or pending.wagonid ~= wagonid
+        or tonumber(pending.networkId) ~= networkId
+        or tonumber(pending.expiresAt) < os.time() then
+        notify(source, 'The lockpick attempt expired.', 'error')
+        return
+    end
+
+    if success ~= true then
+        notify(source, 'The wagon lock resisted the attempt.', 'error')
+        return
+    end
+
+    local wagon = MySQL.single.await([[
+        SELECT `citizenid`, `wagonid`, `model`, `name`, `storage`, `weight`, `locked`, `network_id`, `active`
+        FROM `node7_wagons`
+        WHERE `wagonid` = ?
+        LIMIT 1
+    ]], { wagonid })
+
+    if not wagon or not isLockedValue(wagon.locked) then
+        notify(source, 'The wagon lock state changed.', 'error')
+        return
+    end
+
+    local entity, verifyError = verifyWagonEntity(source, wagon, networkId, Config.Storage.serverDistance)
+    if not entity then
+        debugPrint(('Completed lockpick verification failed for %s: %s'):format(wagonid, tostring(verifyError)))
+        notify(source, verifyError == 'too_far' and 'You moved too far from the wagon.' or 'The wagon entity is not available yet.', 'error')
+        return
+    end
+
+    if tostring(wagon.citizenid) == tostring(citizenid) then
+        notify(source, 'You cannot lockpick your own wagon.', 'error')
+        return
+    end
+
+    local accessSeconds = tonumber((Config.Lockpick or {}).accessSeconds) or 60
+    TemporaryLockpickAccess[accessKey(source, wagonid)] = os.time() + accessSeconds
+    TriggerClientEvent('node7-wagons:client:grantLockpickAccess', source, wagonid, accessSeconds)
+    notify(source, ('Lock picked. Use the rear Open Wagon Storage target within %s seconds.'):format(accessSeconds), 'success')
+end)
+
+RegisterNetEvent('node7-wagons:server:putAway', function(wagonid, networkId)
+    local source = source
+    local citizenid = getCitizenId(source)
+    wagonid = tostring(wagonid or '')
+    networkId = tonumber(networkId) or 0
+    if not citizenid or wagonid == '' or networkId <= 0 then return end
+
+    local wagon = MySQL.single.await([[
+        SELECT `citizenid`, `wagonid`, `model`, `name`, `locked`, `network_id`
+        FROM `node7_wagons`
+        WHERE `wagonid` = ?
+        LIMIT 1
+    ]], { wagonid })
+
+    if not wagon then
+        notify(source, 'This wagon is not registered.', 'error')
+        return
+    end
+
+    if tostring(wagon.citizenid) ~= tostring(citizenid) then
+        notify(source, 'Only the wagon owner can put it away.', 'error')
+        return
+    end
+
+    local maximumDistance = tonumber((Config.PutAway or {}).serverDistance)
+        or tonumber((Config.Storage or {}).serverDistance)
+        or 6.0
+    local entity, verifyError = verifyWagonEntity(source, wagon, networkId, maximumDistance)
+    if not entity then
+        debugPrint(('Put-away verification failed for %s: %s'):format(wagonid, tostring(verifyError)))
+        notify(source, verifyError == 'too_far' and 'Move to the rear of the wagon.' or 'The wagon could not be verified.', 'error')
+        return
+    end
+
+    local updated = MySQL.update.await([[
+        UPDATE `node7_wagons`
+        SET `network_id` = 0
+        WHERE `citizenid` = ? AND `wagonid` = ?
     ]], { citizenid, wagonid })
 
-    if not wagon or tonumber(wagon.network_id) ~= networkId then return end
-    if not isPlayerNearEntity(source, networkId, Config.Storage.serverDistance) then return end
+    if not updated or updated < 1 then
+        notify(source, 'The wagon could not be put away.', 'error')
+        return
+    end
 
-    local locked = tonumber(wagon.locked) == 1
-    local newValue = locked and 0 or 1
-    MySQL.update.await('UPDATE `node7_wagons` SET `locked` = ? WHERE `citizenid` = ? AND `wagonid` = ?', {
-        newValue,
-        citizenid,
-        wagonid,
-    })
+    local spawned = SpawnedBySource[source]
+    if spawned and tostring(spawned.wagonid or '') == wagonid then
+        SpawnedBySource[source] = nil
+    end
+    clearLockpickAccessForWagon(wagonid)
 
-    TriggerClientEvent('node7-wagons:client:lockState', source, wagonid, newValue == 1)
+    if GetResourceState('node7-inventory') == 'started' then
+        local identifier = inventoryIdentifier(wagonid)
+        local ok, inventory = pcall(function()
+            return exports['node7-inventory']:GetInventory(identifier)
+        end)
+        local openedBy = ok and type(inventory) == 'table' and tonumber(inventory.isOpen) or nil
+        if openedBy and openedBy > 0 then
+            pcall(function()
+                exports['node7-inventory']:CloseInventory(openedBy, identifier)
+            end)
+        end
+    end
+
+    TriggerClientEvent('node7-wagons:client:despawn', source, 'Your wagon was put away.', networkId, wagonid)
 end)
 
 RegisterNetEvent('node7-wagons:server:store', function(wagonid, networkId)
@@ -543,57 +957,6 @@ RegisterNetEvent('node7-wagons:server:revokeKeys', function()
     notify(source, 'All shared wagon keys were revoked.', 'success')
 end)
 
-RegisterNetEvent('node7-wagons:server:requestShared', function()
-    local source = source
-    local citizenid = getCitizenId(source)
-    if not citizenid then return end
-
-    local rows = MySQL.query.await([[
-        SELECT `wagonid`, `name`, `storage`, `weight`, `locked`, `keys`, `citizenid`
-        FROM `node7_wagons`
-        WHERE `locked` = 0
-    ]]) or {}
-
-    local shared = {}
-    for _, wagon in ipairs(rows) do
-        local keys = safeJsonArray(wagon.keys)
-        if hasKey(keys, citizenid) then
-            local owner = Node7Core.Functions.GetPlayerByCitizenId(wagon.citizenid)
-            local ownerName = owner and owner.Functions.GetName and owner.Functions.GetName() or wagon.citizenid
-            shared[#shared + 1] = {
-                wagonid = wagon.wagonid,
-                name = wagon.name,
-                storage = wagon.storage,
-                weight = wagon.weight,
-                ownerName = ownerName,
-            }
-        end
-    end
-
-    TriggerClientEvent('node7-wagons:client:sharedList', source, shared)
-end)
-
-RegisterNetEvent('node7-wagons:server:openShared', function(data)
-    local source = source
-    local citizenid = getCitizenId(source)
-    local wagonid = type(data) == 'table' and tostring(data.wagonid or '') or tostring(data or '')
-    if not citizenid or wagonid == '' then return end
-
-    local wagon = MySQL.single.await([[
-        SELECT `wagonid`, `name`, `storage`, `weight`, `locked`, `keys`
-        FROM `node7_wagons`
-        WHERE `wagonid` = ?
-        LIMIT 1
-    ]], { wagonid })
-
-    if not wagon or tonumber(wagon.locked) == 1 or not hasKey(safeJsonArray(wagon.keys), citizenid) then
-        notify(source, 'You no longer have access to that wagon.', 'error')
-        return
-    end
-
-    openWagonInventory(source, wagon)
-end)
-
 RegisterNetEvent('node7-wagons:server:trade', function(targetSource, wagonid, networkId)
     local source = source
     local citizenid = getCitizenId(source)
@@ -657,9 +1020,22 @@ AddEventHandler('playerDropped', function()
     local source = source
     local spawned = SpawnedBySource[source]
     SpawnedBySource[source] = nil
+    PendingLockpicks[source] = nil
 
     if spawned then
         MySQL.update('UPDATE `node7_wagons` SET `network_id` = 0 WHERE `wagonid` = ?', { spawned.wagonid })
+    end
+
+    local prefix = ('%s:'):format(source)
+    for key in pairs(TemporaryLockpickAccess) do
+        if key:sub(1, #prefix) == prefix then
+            TemporaryLockpickAccess[key] = nil
+        end
+    end
+    for key in pairs(LockpickCooldowns) do
+        if key:sub(1, #prefix) == prefix then
+            LockpickCooldowns[key] = nil
+        end
     end
 end)
 
@@ -667,3 +1043,4 @@ AddEventHandler('onResourceStop', function(resourceName)
     if resourceName ~= GetCurrentResourceName() then return end
     MySQL.update('UPDATE `node7_wagons` SET `network_id` = 0')
 end)
+

@@ -1,7 +1,7 @@
 name: node7-wagons
-version: 1.2.0
+version: 1.3.3
 author: NODE7 Development Studios
-description: NODE7 wagon ownership, ox_target interactions, persistent storage, locking, and active wagon calling.
+description: NODE7 wagon ownership, protected storage, lockpicking, ox_target interactions, and active wagon calling.
 
 resources:
   - resource: ox_lib
@@ -10,6 +10,7 @@ resources:
   - resource: node7-core
   - resource: node7-inventory
   - resource: node7-menu
+  - resource: node7-lockpick-minigame
   - resource: node7-wagons
 
 sql:
