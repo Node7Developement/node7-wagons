@@ -7,7 +7,6 @@ Config.SellPercent = 1.0
 Config.Dealer = {
     model = 'U_M_M_BwmStablehand_01',
     coords = vector4(-1811.048, -556.9874, 155.98309, 253.00506),
-    interactDistance = 2.25,
     serviceDistance = 12.0,
     showBlip = true,
     blipName = 'Wagon Store',
@@ -15,14 +14,32 @@ Config.Dealer = {
 }
 
 Config.Storage = {
-    interactDistance = 2.25,
     serverDistance = 5.0,
-    rearExtraOffset = 0.80,
-    textPosition = 'right-center',
-    locationInteractDistance = 3.5,
     locationServiceDistance = 14.0,
     blipSprite = -1236452613,
     blipScale = 0.2,
+}
+
+
+Config.Target = {
+    dealerDistance = 2.5,
+
+    -- RedM wagon/cart entity raycasts are inconsistent with ox_target. The
+    -- resource therefore maintains one lightweight moving sphere at the actual
+    -- rear of the active wagon instead of registering the vehicle entity.
+    wagonDistance = 3.0,
+    wagonZoneRadius = 1.65,
+    wagonRearFallback = -2.2,
+    wagonRearExtra = 0.35,
+    wagonRearHeight = 0.45,
+    wagonZoneUpdateInterval = 600,
+    wagonZoneMoveThreshold = 0.65,
+    wagonZoneHeadingThreshold = 8.0,
+    drawWagonSprite = true,
+
+    storageZoneRadius = 2.5,
+    storageDistance = 3.0,
+    drawStorageSprite = true,
 }
 
 Config.Call = {
@@ -46,8 +63,6 @@ Config.StorageLocations = {
 }
 
 Config.Controls = {
-    interact = 'E',
-    actions = 'G',
     call = 'J',
 }
 

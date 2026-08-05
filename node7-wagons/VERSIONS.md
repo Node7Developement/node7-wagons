@@ -1,3 +1,10 @@
+# 1.2.1
+
+- Replaced unreliable RedM wagon/cart local-entity targeting with a moving rear ox_target sphere.
+- Rear target position now uses each wagon model's dimensions with a safe fallback.
+- Target zone only rebuilds after meaningful movement or rotation for lower client overhead.
+- Storage and wagon-action options now work consistently across carts, coaches, and wagons.
+
 # Versions
 
 ## 1.0.0
@@ -15,3 +22,11 @@
 - Removed unsupported SetNetworkIdCanMigrate call.
 - Fixed active wagon selection relay.
 - Added anywhere wagon calling and ten storage yards.
+
+
+## 1.2.0
+- Replaced TextUI interaction loops with ox_target entity and sphere-zone interactions.
+- Kept J as the active wagon call control.
+- Reworked physical lock handling so unlocking restores wagon/cart mounting.
+- Added target registration and cleanup for spawned wagons, the dealer, and storage yards.
+- Added ox_target to the manifest and recipe start order.

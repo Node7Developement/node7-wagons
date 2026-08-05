@@ -1,10 +1,11 @@
 name: node7-wagons
-version: 1.0.0
+version: 1.2.0
 author: NODE7 Development Studios
-description: NODE7 wagon ownership, dealer management, rear storage interaction, and persistent inventory.
+description: NODE7 wagon ownership, ox_target interactions, persistent storage, locking, and active wagon calling.
 
 resources:
   - resource: ox_lib
+  - resource: ox_target
   - resource: oxmysql
   - resource: node7-core
   - resource: node7-inventory

@@ -7,9 +7,13 @@ local spawnedWagonId
 local spawnedWagonName
 local wagonBlip
 local storageBlips = {}
+local storageTargetZones = {}
 local wagonLocked = false
-local textUiContext
 local openingStorage = false
+local dealerTargetRegistered = false
+local wagonTargetZone
+local wagonTargetLastCoords
+local wagonTargetLastHeading
 
 local function debugPrint(message)
     if Config.Debug then
@@ -30,34 +34,85 @@ local function controlHash(name)
     return Node7Core.Shared.Keybinds and Node7Core.Shared.Keybinds[name]
 end
 
-local function setTextUi(context, text, icon)
-    if textUiContext == context then return end
-
-    if textUiContext then
-        lib.hideTextUI()
-    end
-
-    textUiContext = context
-    if context then
-        lib.showTextUI(text, {
-            position = Config.Storage.textPosition or 'right-center',
-            icon = icon,
-        })
-    end
-end
-
-local function closeTextUi()
-    setTextUi(nil)
-end
-
 local function removeBlipSafe(blip)
     if blip and DoesBlipExist(blip) then
         RemoveBlip(blip)
     end
 end
 
+local function targetStarted()
+    return GetResourceState('ox_target') == 'started'
+end
+
+local function removeWagonTarget()
+    if wagonTargetZone and targetStarted() then
+        pcall(function()
+            exports['ox_target']:removeZone(wagonTargetZone)
+        end)
+    end
+
+    wagonTargetZone = nil
+    wagonTargetLastCoords = nil
+    wagonTargetLastHeading = nil
+end
+
+local function headingDifference(a, b)
+    local difference = math.abs((a or 0.0) - (b or 0.0)) % 360.0
+    return difference > 180.0 and (360.0 - difference) or difference
+end
+
+local function getWagonRearCoords(entity)
+    if not entity or entity == 0 or not DoesEntityExist(entity) then return nil end
+
+    local rearOffset = tonumber(Config.Target and Config.Target.wagonRearFallback) or -2.2
+    local rearHeight = tonumber(Config.Target and Config.Target.wagonRearHeight) or 0.45
+    local rearExtra = tonumber(Config.Target and Config.Target.wagonRearExtra) or 0.35
+
+    if type(GetModelDimensions) == 'function' then
+        local ok, minimum, maximum = pcall(GetModelDimensions, GetEntityModel(entity))
+        if ok and minimum and maximum and minimum.y then
+            rearOffset = minimum.y - rearExtra
+
+            -- Keep the target close to the cargo-bed/rear-frame height across carts,
+            -- coaches, and larger wagons without putting it under the map.
+            local modelHeight = math.max(0.0, (maximum.z or 1.0) - (minimum.z or 0.0))
+            rearHeight = math.max(0.30, math.min(1.10, modelHeight * 0.28))
+        end
+    end
+
+    return GetOffsetFromEntityInWorldCoords(entity, 0.0, rearOffset, rearHeight)
+end
+
+local function applyWagonLockState(entity, locked)
+    if not entity or entity == 0 or not DoesEntityExist(entity) then return end
+
+    -- RedM wagons can remain unmountable when SET_VEHICLE_DOORS_LOCKED is toggled.
+    -- Use the reversible per-player/all-player lock natives instead.
+    local allPlayersOk = pcall(Citizen.InvokeNative, 0x2381977DA948F8DC, entity, locked == true)
+    local playerOk = pcall(Citizen.InvokeNative, 0x359A8EA1FB8D6F0F, entity, PlayerId(), locked == true)
+
+    if not allPlayersOk or not playerOk then
+        debugPrint('One or more wagon lock natives were unavailable; database/storage lock remains active.')
+    end
+
+    if not locked then
+        -- Explicitly clear both restrictions and any failed mount task left behind.
+        pcall(Citizen.InvokeNative, 0x2381977DA948F8DC, entity, false)
+        pcall(Citizen.InvokeNative, 0x359A8EA1FB8D6F0F, entity, PlayerId(), false)
+
+        local playerPed = PlayerPedId()
+        if playerPed and playerPed ~= 0 and not IsPedInAnyVehicle(playerPed, false) then
+            if type(ClearPedTasks) == 'function' then
+                ClearPedTasks(playerPed)
+            elseif type(ClearPedSecondaryTask) == 'function' then
+                ClearPedSecondaryTask(playerPed)
+            end
+        end
+    end
+end
+
 local function deleteSpawnedWagon(silent)
-    closeTextUi()
+    removeWagonTarget()
     removeBlipSafe(wagonBlip)
     wagonBlip = nil
 
@@ -81,28 +136,6 @@ end
 
 local function openMenu(menuData)
     exports['node7-menu']:openMenu(menuData)
-end
-
-local function getRearPosition(entity)
-    if not entity or entity == 0 or not DoesEntityExist(entity) then return nil end
-
-    local model = GetEntityModel(entity)
-    local minDimension = vector3(-1.0, -2.5, -0.5)
-    local ok, minDim = pcall(function()
-        local minimum = GetModelDimensions(model)
-        return minimum
-    end)
-
-    if ok and minDim and minDim.y then
-        minDimension = minDim
-    end
-
-    return GetOffsetFromEntityInWorldCoords(
-        entity,
-        0.0,
-        (tonumber(minDimension.y) or -2.5) - (Config.Storage.rearExtraOffset or 0.8),
-        0.25
-    )
 end
 
 local function wagonNetworkId()
@@ -152,6 +185,84 @@ local function openWagonActions()
             },
         },
     })
+end
+
+local function registerWagonTarget(entity, force)
+    if not entity or entity == 0 or not DoesEntityExist(entity) or not targetStarted() then
+        removeWagonTarget()
+        return
+    end
+
+    local rearCoords = getWagonRearCoords(entity)
+    if not rearCoords then return end
+
+    local heading = GetEntityHeading(entity)
+    local moveThreshold = tonumber(Config.Target and Config.Target.wagonZoneMoveThreshold) or 0.65
+    local headingThreshold = tonumber(Config.Target and Config.Target.wagonZoneHeadingThreshold) or 8.0
+
+    if not force and wagonTargetZone and wagonTargetLastCoords then
+        local moved = #(rearCoords - wagonTargetLastCoords)
+        local turned = headingDifference(heading, wagonTargetLastHeading)
+        if moved < moveThreshold and turned < headingThreshold then
+            return
+        end
+    end
+
+    removeWagonTarget()
+
+    local targetDistance = tonumber(Config.Target and Config.Target.wagonDistance) or 3.0
+    local zoneRadius = tonumber(Config.Target and Config.Target.wagonZoneRadius) or 1.65
+
+    wagonTargetZone = exports['ox_target']:addSphereZone({
+        name = 'node7_wagons_rear',
+        coords = rearCoords,
+        radius = zoneRadius,
+        debug = Config.Debug == true,
+        drawSprite = (Config.Target and Config.Target.drawWagonSprite) == true,
+        options = {
+            {
+                name = 'node7_wagons_storage',
+                label = 'Open Wagon Storage',
+                icon = 'fa-solid fa-box-open',
+                distance = targetDistance,
+                canInteract = function()
+                    if not spawnedWagonId or not spawnedWagon or not DoesEntityExist(spawnedWagon) then
+                        return false
+                    end
+                    if IsPedInAnyVehicle(PlayerPedId(), false) then return false end
+
+                    local currentRear = getWagonRearCoords(spawnedWagon)
+                    return currentRear ~= nil
+                        and #(GetEntityCoords(PlayerPedId()) - currentRear) <= (targetDistance + zoneRadius)
+                end,
+                onSelect = function()
+                    openStorage()
+                end,
+            },
+            {
+                name = 'node7_wagons_actions',
+                label = 'Wagon Actions',
+                icon = 'fa-solid fa-list',
+                distance = targetDistance,
+                canInteract = function()
+                    if not spawnedWagonId or not spawnedWagon or not DoesEntityExist(spawnedWagon) then
+                        return false
+                    end
+                    if IsPedInAnyVehicle(PlayerPedId(), false) then return false end
+
+                    local currentRear = getWagonRearCoords(spawnedWagon)
+                    return currentRear ~= nil
+                        and #(GetEntityCoords(PlayerPedId()) - currentRear) <= (targetDistance + zoneRadius)
+                end,
+                onSelect = function()
+                    openWagonActions()
+                end,
+            },
+        },
+    })
+
+    wagonTargetLastCoords = rearCoords
+    wagonTargetLastHeading = heading
 end
 
 local function openDealerMenu()
@@ -447,7 +558,8 @@ RegisterNetEvent('node7-wagons:client:spawn', function(data)
     spawnedWagonId = data.wagonid
     spawnedWagonName = data.name or 'Owned Wagon'
     wagonLocked = data.locked == true or tonumber(data.locked) == 1
-    SetVehicleDoorsLocked(spawnedWagon, wagonLocked and 2 or 1)
+    applyWagonLockState(spawnedWagon, wagonLocked)
+    registerWagonTarget(spawnedWagon, true)
 
     Entity(spawnedWagon).state:set('node7WagonId', spawnedWagonId, true)
     Entity(spawnedWagon).state:set('node7WagonOwner', data.citizenid, true)
@@ -466,7 +578,7 @@ RegisterNetEvent('node7-wagons:client:lockState', function(wagonid, locked)
     if wagonid ~= spawnedWagonId then return end
     wagonLocked = locked == true
     if spawnedWagon and DoesEntityExist(spawnedWagon) then
-        SetVehicleDoorsLocked(spawnedWagon, wagonLocked and 2 or 1)
+        applyWagonLockState(spawnedWagon, wagonLocked)
     end
     notify(wagonLocked and 'Wagon locked.' or 'Wagon unlocked.', 'success')
 end)
@@ -501,112 +613,92 @@ CreateThread(function()
         Citizen.InvokeNative(0x9CB1A1623062F402, dealerBlip, Config.Dealer.blipName)
     end
 
+    if targetStarted() then
+        exports['ox_target']:addLocalEntity(dealerPed, {
+            {
+                name = 'node7_wagons_dealer',
+                label = 'Open Wagon Dealer',
+                icon = 'fas fa-horse-head',
+                distance = (Config.Target and Config.Target.dealerDistance) or 2.5,
+                onSelect = function()
+                    openDealerMenu()
+                end,
+            },
+        })
+        dealerTargetRegistered = true
+    end
+
     for index, location in ipairs(Config.StorageLocations or {}) do
+        local locationCoords = location.coords
+        local point = vector3(locationCoords.x, locationCoords.y, locationCoords.z)
+
         if location.showBlip ~= false then
-            local locationCoords = location.coords
             local blip = Citizen.InvokeNative(
                 0x554D9D53F696D002,
                 1664425300,
-                vector3(locationCoords.x, locationCoords.y, locationCoords.z)
+                point
             )
             SetBlipSprite(blip, location.blipSprite or Config.Storage.blipSprite)
             SetBlipScale(blip, location.blipScale or Config.Storage.blipScale or 0.2)
             Citizen.InvokeNative(0x9CB1A1623062F402, blip, location.name or 'Wagon Storage')
             storageBlips[index] = blip
         end
+
+        if targetStarted() then
+            local serviceDistance = location.serviceDistance or Config.Storage.locationServiceDistance
+            local zoneId = exports['ox_target']:addSphereZone({
+                name = ('node7_wagons_storage_%s'):format(index),
+                coords = point,
+                radius = location.targetRadius or ((Config.Target and Config.Target.storageZoneRadius) or 2.5),
+                debug = Config.Debug == true,
+                drawSprite = (Config.Target and Config.Target.drawStorageSprite) ~= false,
+                options = {
+                    {
+                        name = ('node7_wagons_store_%s'):format(index),
+                        label = 'Store Active Wagon',
+                        icon = 'fas fa-warehouse',
+                        distance = (Config.Target and Config.Target.storageDistance) or 3.0,
+                        canInteract = function()
+                            if not spawnedWagon or not spawnedWagonId or not DoesEntityExist(spawnedWagon) then
+                                return false
+                            end
+                            return #(GetEntityCoords(spawnedWagon) - point) <= serviceDistance
+                        end,
+                        onSelect = function()
+                            TriggerServerEvent('node7-wagons:server:store', spawnedWagonId, wagonNetworkId())
+                        end,
+                    },
+                    {
+                        name = ('node7_wagons_manage_%s'):format(index),
+                        label = 'Manage Owned Wagons',
+                        icon = 'fas fa-list',
+                        distance = (Config.Target and Config.Target.storageDistance) or 3.0,
+                        onSelect = function()
+                            TriggerServerEvent('node7-wagons:server:requestOwned')
+                        end,
+                    },
+                },
+            })
+            storageTargetZones[index] = zoneId
+        end
     end
 end)
 
 CreateThread(function()
-    local interact = controlHash(Config.Controls.interact) or 0xCEFD9220
-    local actions = controlHash(Config.Controls.actions) or 0x760A9C6F
-
     while true do
-        local waitTime = 500
-        local playerPed = PlayerPedId()
-        local playerCoords = GetEntityCoords(playerPed)
-        local context
-
-        for index, location in ipairs(Config.StorageLocations or {}) do
-            local locationCoords = location.coords
-            local point = vector3(locationCoords.x, locationCoords.y, locationCoords.z)
-            local playerDistance = #(playerCoords - point)
-
-            if playerDistance <= (location.interactDistance or Config.Storage.locationInteractDistance) then
-                waitTime = 0
-                local wagonAtLocation = false
-
-                if spawnedWagon and DoesEntityExist(spawnedWagon) then
-                    local wagonDistance = #(GetEntityCoords(spawnedWagon) - point)
-                    wagonAtLocation = wagonDistance <= (location.serviceDistance or Config.Storage.locationServiceDistance)
-                end
-
-                context = ('wagon-storage-%s'):format(index)
-                if wagonAtLocation then
-                    setTextUi(
-                        context,
-                        ('[%s] Store Wagon  [%s] Manage Wagons'):format(Config.Controls.interact, Config.Controls.actions),
-                        'warehouse'
-                    )
-                    if IsControlJustReleased(0, interact) then
-                        TriggerServerEvent('node7-wagons:server:store', spawnedWagonId, wagonNetworkId())
-                    elseif IsControlJustReleased(0, actions) then
-                        TriggerServerEvent('node7-wagons:server:requestOwned')
-                    end
-                else
-                    setTextUi(
-                        context,
-                        ('[%s] Manage Wagons  [%s] Call Active Wagon'):format(Config.Controls.actions, Config.Controls.call),
-                        'warehouse'
-                    )
-                    if IsControlJustReleased(0, actions) then
-                        TriggerServerEvent('node7-wagons:server:requestOwned')
-                    end
-                end
-                break
+        if spawnedWagon and DoesEntityExist(spawnedWagon) then
+            if targetStarted() then
+                registerWagonTarget(spawnedWagon, false)
+            else
+                removeWagonTarget()
             end
-        end
-
-        if not context and spawnedWagon and DoesEntityExist(spawnedWagon) then
-            local rearCoords = getRearPosition(spawnedWagon)
-            if rearCoords then
-                local rearDistance = #(playerCoords - rearCoords)
-                if rearDistance <= Config.Storage.interactDistance and not IsPedInAnyVehicle(playerPed, false) then
-                    waitTime = 0
-                    context = 'wagon-rear'
-                    setTextUi(
-                        context,
-                        ('[%s] Open Storage  [%s] Wagon Actions'):format(Config.Controls.interact, Config.Controls.actions),
-                        'box-open'
-                    )
-
-                    if IsControlJustReleased(0, interact) then
-                        openStorage()
-                    elseif IsControlJustReleased(0, actions) then
-                        openWagonActions()
-                    end
-                end
+            Wait(tonumber(Config.Target and Config.Target.wagonZoneUpdateInterval) or 600)
+        else
+            if wagonTargetZone then
+                removeWagonTarget()
             end
+            Wait(1500)
         end
-
-        if not context then
-            local dealer = Config.Dealer.coords
-            local dealerDistance = #(playerCoords - vector3(dealer.x, dealer.y, dealer.z))
-            if dealerDistance <= Config.Dealer.interactDistance then
-                waitTime = 0
-                context = 'wagon-dealer'
-                setTextUi(context, ('[%s] Open Wagon Dealer'):format(Config.Controls.interact), 'horse-head')
-                if IsControlJustReleased(0, interact) then
-                    openDealerMenu()
-                end
-            end
-        end
-
-        if not context and textUiContext then
-            closeTextUi()
-        end
-
-        Wait(waitTime)
     end
 end)
 
@@ -635,8 +727,24 @@ end)
 
 AddEventHandler('onResourceStop', function(resourceName)
     if resourceName ~= GetCurrentResourceName() then return end
-    closeTextUi()
     deleteSpawnedWagon(true)
+
+    if dealerTargetRegistered and dealerPed and DoesEntityExist(dealerPed) and targetStarted() then
+        pcall(function()
+            exports['ox_target']:removeLocalEntity(dealerPed, 'node7_wagons_dealer')
+        end)
+    end
+    dealerTargetRegistered = false
+
+    if targetStarted() then
+        for _, zoneId in pairs(storageTargetZones) do
+            pcall(function()
+                exports['ox_target']:removeZone(zoneId)
+            end)
+        end
+    end
+    storageTargetZones = {}
+
     removeBlipSafe(dealerBlip)
     for _, blip in pairs(storageBlips) do
         removeBlipSafe(blip)
