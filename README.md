@@ -1,6 +1,14 @@
 [README.md](https://github.com/user-attachments/files/30753902/README.md)
 # node7-wagons
 
+
+
+
+<img width="1912" height="1074" alt="storageownedwagons" src="https://github.com/user-attachments/assets/edfc0df1-cac1-4563-8ad3-930397d96518" />
+
+
+
+
 NODE7 wagon ownership, purchasing, persistent storage, locking, shared keys, trading, selling, and dealer management for RedM.
 
 Converted from the supplied `st-wagons` package for the NODE7 framework. The original top-level runtime structure is retained:
